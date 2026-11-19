@@ -7,3 +7,9 @@ traces/
 dist/
 dist_promoted/
 scratch/
+
+# Internal Development Tooling & Byzantine Review Sentinels
+*review_consensus*
+*byzantine*
+consensus_reports/
+scratch/
