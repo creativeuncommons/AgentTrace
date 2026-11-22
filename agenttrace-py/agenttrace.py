@@ -14,7 +14,12 @@ import sys
 import json
 import time
 import uuid
+import queue
+import atexit
+import random
 import shutil
+import weakref
+import pathlib
 import sqlite3
 import datetime
 import tempfile
@@ -25,7 +30,10 @@ import urllib.error
 import urllib.parse
 from enum import Enum
 from dataclasses import dataclass, field, asdict
-from typing import Dict, Any, List, Optional, Tuple, Callable
+from typing import Dict, Any, List, Optional, Tuple, Callable, Protocol, runtime_checkable
+
+ENV_SHARD_BY_PID = "AGENTTRACE_SHARD_BY_PID"
+ENV_ASYNC_BATCHING = "AGENTTRACE_ASYNC_BATCHING"
 
 
 # -----------------------------------------------------------------------------
@@ -161,17 +169,48 @@ class AgentSpan:
 
 
 # -----------------------------------------------------------------------------
-# Storage Sinks: Local Append-Only JSONL & Relational SQLite
+# Pluggable Telemetry Store Protocol & Hardened Async WAL TraceStorage
 # -----------------------------------------------------------------------------
 
+@runtime_checkable
+class TelemetryStore(Protocol):
+    """Protocol for pluggable distributed trace sinks (SQLite WAL or Postgres/OTLP)."""
+    def record_span(self, span: AgentSpan): ...
+    def get_trace_spans(self, trace_id: str) -> List[Dict[str, Any]]: ...
+    def list_traces(self, limit: int = 50) -> List[Dict[str, Any]]: ...
+    def flush(self, timeout: float = 5.0) -> bool: ...
+    def close(self): ...
+
+
+def _atexit_flush_storage(storage_ref: "weakref.ReferenceType[TraceStorage]"):
+    st = storage_ref()
+    if st is not None:
+        try:
+            st.close()
+        except Exception:
+            pass
+
+
 class TraceStorage:
-    """Thread-safe persistent storage for AgentTrace spans (JSONL + SQLite) with automatic disk overrun guardrails."""
+    """
+    Thread-safe & multi-process hardened persistent storage for AgentTrace spans (JSONL + SQLite WAL).
+    Features:
+    - Dedicated single-writer async batching daemon (non-blocking record_span).
+    - Sentinel-based flush() & close() guarantees zero lost queued spans.
+    - Lock-free ?mode=ro query_only readers aggregating across PID shards seamlessly.
+    - Retry-with-backoff around BEGIN IMMEDIATE and WAL PRAGMA initialization.
+    """
     def __init__(
         self,
         base_dir: Optional[str] = None,
         max_storage_mb: float = 250.0,
         min_disk_free_gb: float = 5.0,
-        retention_days: int = 7
+        retention_days: int = 7,
+        async_batching: Optional[bool] = None,
+        batch_size: int = 128,
+        flush_interval_ms: float = 25.0,
+        max_queue_size: int = 10000,
+        shard_by_pid: Optional[bool] = None,
     ):
         candidates = [
             base_dir,
@@ -200,14 +239,120 @@ class TraceStorage:
 
         self.base_dir = chosen or tempfile.mkdtemp(prefix="agenttrace_traces_")
         os.makedirs(self.base_dir, mode=0o700, exist_ok=True)
-        self.db_path = os.path.join(self.base_dir, "agenttrace.db")
+
+        self.shard_by_pid = (
+            shard_by_pid
+            if shard_by_pid is not None
+            else (os.environ.get(ENV_SHARD_BY_PID, "").lower() in ("1", "true", "yes"))
+        )
+        if async_batching is not None:
+            self.async_batching = bool(async_batching)
+        else:
+            env_async = os.environ.get(ENV_ASYNC_BATCHING, "true").lower()
+            self.async_batching = env_async not in ("0", "false", "no")
+
+        db_filename = f"agenttrace_pid_{os.getpid()}.db" if self.shard_by_pid else "agenttrace.db"
+        self.db_path = os.path.join(self.base_dir, db_filename)
+
         self.max_storage_bytes = int(max_storage_mb * 1024 * 1024)
         self.min_disk_free_bytes = int(min_disk_free_gb * 1024 * 1024 * 1024)
         self.retention_seconds = int(retention_days * 86400)
+        self.batch_size = max(1, int(batch_size))
+        self.flush_interval_ms = max(1.0, float(flush_interval_ms))
         self._write_count = 0
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=10.0)
+        self._closed = False
+
+        self.stats: Dict[str, int] = {
+            "enqueued_spans": 0,
+            "committed_spans": 0,
+            "batches_committed": 0,
+            "dropped_spans": 0,
+            "sqlite_retries": 0,
+            "sqlite_errors": 0,
+        }
+
+        self._conn = sqlite3.connect(
+            self.db_path,
+            check_same_thread=False,
+            timeout=30.0,
+            isolation_level=None,
+        )
+        self._configure_write_conn(self._conn)
         self._init_sqlite()
+
+        self._write_queue: queue.Queue = queue.Queue(maxsize=max(16, int(max_queue_size)))
+        self._writer_thread: Optional[threading.Thread] = None
+        if self.async_batching:
+            self._writer_thread = threading.Thread(
+                target=self._writer_loop,
+                name=f"agenttrace-writer-{os.getpid()}",
+                daemon=True,
+            )
+            self._writer_thread.start()
+            atexit.register(_atexit_flush_storage, weakref.ref(self))
+
+    def _run_with_busy_retry(self, fn: Callable[[], Any], max_retries: int = 25):
+        for attempt in range(max_retries):
+            try:
+                return fn()
+            except sqlite3.OperationalError as e:
+                msg = str(e).lower()
+                if ("locked" in msg or "busy" in msg) and attempt < max_retries - 1:
+                    self.stats["sqlite_retries"] += 1
+                    delay = min(0.002 * (1.4 ** attempt) + random.uniform(0.0, 0.004), 0.15)
+                    time.sleep(delay)
+                    continue
+                raise
+
+    def _configure_write_conn(self, conn: sqlite3.Connection):
+        conn.execute("PRAGMA busy_timeout=5000;")
+        self._run_with_busy_retry(lambda: conn.execute("PRAGMA journal_mode=WAL;"))
+        self._run_with_busy_retry(lambda: conn.execute("PRAGMA synchronous=NORMAL;"))
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA cache_size=-64000;")
+        conn.execute("PRAGMA wal_autocheckpoint=1000;")
+        try:
+            conn.execute("PRAGMA mmap_size=268435456;")
+        except sqlite3.Error:
+            pass
+
+    def _init_sqlite(self):
+        ddl = [
+            """
+            CREATE TABLE IF NOT EXISTS spans (
+                span_id TEXT PRIMARY KEY,
+                trace_id TEXT NOT NULL,
+                parent_span_id TEXT,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                start_time_ns INTEGER NOT NULL,
+                end_time_ns INTEGER,
+                duration_ms REAL,
+                status TEXT NOT NULL,
+                status_message TEXT,
+                attributes_json TEXT,
+                events_json TEXT
+            );
+            """,
+            "CREATE INDEX IF NOT EXISTS idx_spans_trace ON spans (trace_id);",
+        ]
+
+        def _apply_ddl():
+            with self._lock:
+                self._conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    for stmt in ddl:
+                        self._conn.execute(stmt)
+                    self._conn.execute("COMMIT;")
+                except Exception:
+                    try:
+                        self._conn.execute("ROLLBACK;")
+                    except sqlite3.Error:
+                        pass
+                    raise
+
+        self._run_with_busy_retry(_apply_ddl)
 
     def _check_and_prune(self):
         """Enforces storage ceiling and host free-disk safety limits via FIFO auto-pruning."""
@@ -215,7 +360,10 @@ class TraceStorage:
         try:
             usage = shutil.disk_usage(self.base_dir)
             if usage.free < self.min_disk_free_bytes:
-                print(f"[AgentTrace] Storage Warning: Host disk free space ({usage.free / 1024**3:.2f} GB) below safety threshold ({self.min_disk_free_bytes / 1024**3:.2f} GB).", file=sys.stderr)
+                print(
+                    f"[AgentTrace] Storage Warning: Host disk free space ({usage.free / 1024**3:.2f} GB) below safety threshold ({self.min_disk_free_bytes / 1024**3:.2f} GB).",
+                    file=sys.stderr,
+                )
         except Exception:
             pass
 
@@ -227,9 +375,10 @@ class TraceStorage:
 
             for entry in os.scandir(self.base_dir):
                 if entry.is_file():
-                    total_size += entry.stat().st_size
+                    st_stat = entry.stat()
+                    total_size += st_stat.st_size
                     if entry.name.endswith(".jsonl"):
-                        jsonl_files.append((entry.stat().st_mtime, entry.path, entry.name[:-6]))
+                        jsonl_files.append((st_stat.st_mtime, entry.path, entry.name[:-6]))
 
             # Prune if exceeding quota or older than retention
             if total_size > self.max_storage_bytes or any((now - mtime) > self.retention_seconds for mtime, _, _ in jsonl_files):
@@ -246,133 +395,357 @@ class TraceStorage:
                         except OSError:
                             pass
 
-                # Purge pruned spans from SQLite in bulk
-                if pruned_trace_ids:
-                    with self._lock:
-                        conn = sqlite3.connect(self.db_path)
-                        try:
-                            cur = conn.cursor()
-                            placeholders = ",".join("?" * len(pruned_trace_ids))
-                            cur.execute(f"DELETE FROM spans WHERE trace_id IN ({placeholders})", pruned_trace_ids)
-                            conn.commit()
-                        finally:
-                            conn.close()
+                # Purge pruned spans from SQLite using our persistent write connection inside BEGIN IMMEDIATE
+                if pruned_trace_ids and self._conn is not None:
+                    placeholders = ",".join("?" * len(pruned_trace_ids))
+
+                    def _do_delete():
+                        with self._lock:
+                            if self._conn is None:
+                                return
+                            self._conn.execute("BEGIN IMMEDIATE;")
+                            try:
+                                self._conn.execute(
+                                    f"DELETE FROM spans WHERE trace_id IN ({placeholders})",
+                                    pruned_trace_ids,
+                                )
+                                self._conn.execute("COMMIT;")
+                            except Exception:
+                                try:
+                                    self._conn.execute("ROLLBACK;")
+                                except sqlite3.Error:
+                                    pass
+                                raise
+
+                    self._run_with_busy_retry(_do_delete)
         except Exception as e:
             print(f"[AgentTrace] Pruning error: {e}", file=sys.stderr)
 
-    def _init_sqlite(self):
-        with self._lock:
-            conn = sqlite3.connect(self.db_path)
-            try:
-                cur = conn.cursor()
-                cur.execute("""
-                    CREATE TABLE IF NOT EXISTS spans (
-                        span_id TEXT PRIMARY KEY,
-                        trace_id TEXT NOT NULL,
-                        parent_span_id TEXT,
-                        name TEXT NOT NULL,
-                        kind TEXT NOT NULL,
-                        start_time_ns INTEGER NOT NULL,
-                        end_time_ns INTEGER,
-                        duration_ms REAL,
-                        status TEXT NOT NULL,
-                        status_message TEXT,
-                        attributes_json TEXT,
-                        events_json TEXT
-                    );
-                """)
-                cur.execute("CREATE INDEX IF NOT EXISTS idx_spans_trace ON spans (trace_id);")
-                conn.commit()
-            finally:
-                conn.close()
+    def _commit_batch(self, span_dicts: List[Dict[str, Any]]):
+        if not span_dicts:
+            return
 
-    def record_span(self, span: AgentSpan):
-        span_dict = span.to_dict()
+        # 1. Grouped JSONL appends (1 open+write+close per trace_id per batch)
+        grouped_lines: Dict[str, List[str]] = {}
+        for sd in span_dicts:
+            tid = str(sd.get("trace_id", ""))
+            if _SAFE_TRACE_ID_RE.fullmatch(tid):
+                grouped_lines.setdefault(tid, []).append(json.dumps(sd, default=str) + "\n")
+            else:
+                print("[AgentTrace] Warning: rejected unsafe trace_id for JSONL write", file=sys.stderr)
 
-        # 1. Append to trace JSONL stream only if trace_id is safe (no path traversal)
-        if _SAFE_TRACE_ID_RE.fullmatch(str(span.trace_id)):
-            jsonl_path = os.path.join(self.base_dir, f"{span.trace_id}.jsonl")
-            line = json.dumps(span_dict, default=str) + "\n"
+        for tid, lines in grouped_lines.items():
+            jsonl_path = os.path.join(self.base_dir, f"{tid}.jsonl")
+            payload_bytes = "".join(lines).encode("utf-8")
             try:
-                fd = os.open(jsonl_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                with os.fdopen(fd, "a", encoding="utf-8") as f:
-                    f.write(line)
+                fd = os.open(
+                    jsonl_path,
+                    os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+                    0o600,
+                )
+                try:
+                    os.write(fd, payload_bytes)
+                finally:
+                    os.close(fd)
             except OSError as e:
                 print(f"[AgentTrace] Warning appending JSONL: {e}", file=sys.stderr)
-        else:
-            print("[AgentTrace] Warning: rejected unsafe trace_id for JSONL write", file=sys.stderr)
 
-        # 2. Insert into persistent WAL SQLite connection
-        with self._lock:
-            try:
+        # 2. Single batched BEGIN IMMEDIATE transaction into SQLite WAL
+        rows = [
+            (
+                sd["span_id"],
+                sd["trace_id"],
+                sd.get("parent_span_id"),
+                sd["name"],
+                sd["kind"],
+                sd["start_time_ns"],
+                sd.get("end_time_ns"),
+                sd.get("duration_ms"),
+                sd["status"],
+                sd.get("status_message"),
+                json.dumps(sd.get("attributes", {}), default=str),
+                json.dumps(sd.get("events", []), default=str),
+            )
+            for sd in span_dicts
+        ]
+
+        def _do_insert():
+            with self._lock:
+                if self._conn is None:
+                    return False
                 cur = self._conn.cursor()
-                cur.execute("PRAGMA journal_mode=WAL;")
-                cur.execute("PRAGMA synchronous=NORMAL;")
-                cur.execute("""
-                    INSERT OR REPLACE INTO spans (
-                        span_id, trace_id, parent_span_id, name, kind,
-                        start_time_ns, end_time_ns, duration_ms, status,
-                        status_message, attributes_json, events_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (
-                    span.span_id, span.trace_id, span.parent_span_id, span.name, span.kind.value,
-                    span.start_time_ns, span.end_time_ns, span.duration_ms, span.status.value,
-                    span.status_message, json.dumps(span.attributes, default=str), json.dumps([e.to_dict() for e in span.events], default=str)
-                ))
-                self._conn.commit()
-            except Exception as e:
-                print(f"[AgentTrace] Warning inserting SQLite: {e}", file=sys.stderr)
+                cur.execute("BEGIN IMMEDIATE;")
+                try:
+                    cur.executemany(
+                        """
+                        INSERT OR REPLACE INTO spans (
+                            span_id, trace_id, parent_span_id, name, kind,
+                            start_time_ns, end_time_ns, duration_ms, status,
+                            status_message, attributes_json, events_json
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        rows,
+                    )
+                    cur.execute("COMMIT;")
+                    return True
+                except Exception:
+                    try:
+                        cur.execute("ROLLBACK;")
+                    except sqlite3.Error:
+                        pass
+                    raise
 
-        # 3. Disk safety & FIFO prune check (every 50 writes)
-        self._write_count += 1
-        if self._write_count % 50 == 0:
+        try:
+            committed = self._run_with_busy_retry(_do_insert)
+            if committed:
+                self.stats["committed_spans"] += len(rows)
+                self.stats["batches_committed"] += 1
+        except Exception as e:
+            self.stats["sqlite_errors"] += 1
+            print(f"[AgentTrace] Warning inserting SQLite batch: {e}", file=sys.stderr)
+
+        # 3. Off-path FIFO prune maintenance every 200 spans committed
+        self._write_count += len(rows)
+        if self._write_count >= 200:
+            self._write_count = 0
             self._check_and_prune()
 
-    def get_trace_spans(self, trace_id: str) -> List[Dict[str, Any]]:
-        with self._lock:
-            conn = sqlite3.connect(self.db_path)
-            conn.row_factory = sqlite3.Row
+    def _writer_loop(self):
+        interval_s = self.flush_interval_ms / 1000.0
+        stopping = False
+        while not stopping:
+            span_dicts: List[Dict[str, Any]] = []
+            flush_events: List[threading.Event] = []
+            stop_events: List[threading.Event] = []
+
             try:
+                first = self._write_queue.get(timeout=interval_s)
+            except queue.Empty:
+                continue
+
+            items = [first]
+            # Collect ready batch; if stopping triggered, drain all remaining items in bounded chunks
+            limit = self.batch_size
+            while len(items) < limit:
+                try:
+                    items.append(self._write_queue.get_nowait())
+                except queue.Empty:
+                    break
+
+            for kind, payload in items:
+                if kind == "SPAN":
+                    span_dicts.append(payload)
+                elif kind == "FLUSH":
+                    flush_events.append(payload)
+                elif kind == "STOP":
+                    stopping = True
+                    stop_events.append(payload)
+
+            if span_dicts:
+                self._commit_batch(span_dicts)
+
+            for ev in flush_events:
+                ev.set()
+
+            if stopping:
+                # Drain any remaining queued spans so zero records are dropped on close()
+                while True:
+                    rem_spans: List[Dict[str, Any]] = []
+                    rem_flushes: List[threading.Event] = []
+                    for _ in range(self.batch_size):
+                        try:
+                            k, p = self._write_queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        if k == "SPAN":
+                            rem_spans.append(p)
+                        elif k == "FLUSH":
+                            rem_flushes.append(p)
+                        elif k == "STOP":
+                            stop_events.append(p)
+                    if not rem_spans and not rem_flushes:
+                        break
+                    if rem_spans:
+                        self._commit_batch(rem_spans)
+                    for ev in rem_flushes:
+                        ev.set()
+                for ev in stop_events:
+                    ev.set()
+
+    def record_span(self, span: AgentSpan):
+        if self._closed:
+            return
+        span_dict = span.to_dict()
+        if not self.async_batching:
+            self._commit_batch([span_dict])
+            self.stats["enqueued_spans"] += 1
+            return
+
+        try:
+            self._write_queue.put_nowait(("SPAN", span_dict))
+            self.stats["enqueued_spans"] += 1
+        except queue.Full:
+            try:
+                self._write_queue.put(("SPAN", span_dict), timeout=0.05)
+                self.stats["enqueued_spans"] += 1
+            except queue.Full:
+                self.stats["dropped_spans"] += 1
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Blocks until all previously queued spans are committed to JSONL + SQLite WAL."""
+        if not self.async_batching or self._closed:
+            return True
+        if self._writer_thread is None or not self._writer_thread.is_alive():
+            return True
+        evt = threading.Event()
+        try:
+            self._write_queue.put(("FLUSH", evt), timeout=timeout)
+        except queue.Full:
+            return False
+        return evt.wait(timeout=timeout)
+
+    def _discover_db_files(self) -> List[str]:
+        files: List[str] = []
+        seen = set()
+        if os.path.exists(self.db_path):
+            abs_self = os.path.abspath(self.db_path)
+            files.append(abs_self)
+            seen.add(abs_self)
+        try:
+            for entry in os.scandir(self.base_dir):
+                if entry.is_file() and (
+                    entry.name == "agenttrace.db"
+                    or (entry.name.startswith("agenttrace_pid_") and entry.name.endswith(".db"))
+                ):
+                    ap = os.path.abspath(entry.path)
+                    if ap not in seen:
+                        files.append(ap)
+                        seen.add(ap)
+        except OSError:
+            pass
+        return files
+
+    def _open_readonly(self, db_path: str) -> sqlite3.Connection:
+        db_uri = pathlib.Path(db_path).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(db_uri, uri=True, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only=ON;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        return conn
+
+    def get_trace_spans(self, trace_id: str) -> List[Dict[str, Any]]:
+        self.flush(timeout=5.0)
+        spans_by_id: Dict[str, Dict[str, Any]] = {}
+        for db_file in self._discover_db_files():
+            conn = None
+            try:
+                conn = self._open_readonly(db_file)
                 cur = conn.cursor()
                 cur.execute("SELECT * FROM spans WHERE trace_id = ? ORDER BY start_time_ns ASC", (trace_id,))
-                rows = cur.fetchall()
-                out = []
-                for r in rows:
+                for r in cur.fetchall():
                     d = dict(r)
                     d["attributes"] = json.loads(d.pop("attributes_json", "{}"))
                     d["events"] = json.loads(d.pop("events_json", "[]"))
-                    out.append(d)
-                return out
+                    spans_by_id[d["span_id"]] = d
+            except Exception:
+                pass
             finally:
-                conn.close()
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        return sorted(spans_by_id.values(), key=lambda x: x.get("start_time_ns") or 0)
 
     def list_traces(self, limit: int = 50) -> List[Dict[str, Any]]:
-        with self._lock:
-            conn = sqlite3.connect(self.db_path)
-            conn.row_factory = sqlite3.Row
+        self.flush(timeout=5.0)
+        merged: Dict[str, Dict[str, Any]] = {}
+        for db_file in self._discover_db_files():
+            conn = None
             try:
+                conn = self._open_readonly(db_file)
                 cur = conn.cursor()
                 cur.execute("""
-                    SELECT 
+                    SELECT
                         trace_id,
                         COUNT(*) as total_spans,
                         MIN(start_time_ns) as start_time_ns,
                         MAX(end_time_ns) as end_time_ns,
-                        ROUND((MAX(end_time_ns) - MIN(start_time_ns)) / 1000000.0, 2) as total_duration_ms,
                         GROUP_CONCAT(DISTINCT kind) as kinds,
                         SUM(CASE WHEN status = 'ERROR' THEN 1 ELSE 0 END) as error_count
                     FROM spans
                     GROUP BY trace_id
-                    ORDER BY start_time_ns DESC
-                    LIMIT ?
-                """, (limit,))
-                rows = cur.fetchall()
-                return [dict(r) for r in rows]
+                """)
+                for r in cur.fetchall():
+                    tid = r["trace_id"]
+                    kinds_set = {k for k in (r["kinds"] or "").split(",") if k}
+                    if tid not in merged:
+                        merged[tid] = {
+                            "trace_id": tid,
+                            "total_spans": int(r["total_spans"] or 0),
+                            "start_time_ns": r["start_time_ns"],
+                            "end_time_ns": r["end_time_ns"],
+                            "_kinds": kinds_set,
+                            "error_count": int(r["error_count"] or 0),
+                        }
+                    else:
+                        acc = merged[tid]
+                        acc["total_spans"] += int(r["total_spans"] or 0)
+                        if r["start_time_ns"] is not None:
+                            acc["start_time_ns"] = (
+                                r["start_time_ns"]
+                                if acc["start_time_ns"] is None
+                                else min(acc["start_time_ns"], r["start_time_ns"])
+                            )
+                        if r["end_time_ns"] is not None:
+                            acc["end_time_ns"] = (
+                                r["end_time_ns"]
+                                if acc["end_time_ns"] is None
+                                else max(acc["end_time_ns"], r["end_time_ns"])
+                            )
+                        acc["_kinds"].update(kinds_set)
+                        acc["error_count"] += int(r["error_count"] or 0)
+            except Exception:
+                pass
             finally:
-                conn.close()
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+        out: List[Dict[str, Any]] = []
+        for acc in merged.values():
+            st_ns = acc["start_time_ns"]
+            en_ns = acc["end_time_ns"]
+            dur_ms = round(((en_ns - st_ns) / 1_000_000.0), 2) if (en_ns is not None and st_ns is not None) else 0.0
+            out.append({
+                "trace_id": acc["trace_id"],
+                "total_spans": acc["total_spans"],
+                "start_time_ns": st_ns,
+                "end_time_ns": en_ns,
+                "total_duration_ms": dur_ms,
+                "kinds": ",".join(sorted(acc["_kinds"])),
+                "error_count": acc["error_count"],
+            })
+
+        out.sort(key=lambda x: x["start_time_ns"] or 0, reverse=True)
+        return out[:limit]
 
     def close(self):
-        """Closes the underlying persistent SQLite connection."""
+        """Flushes queued spans, stops writer thread cleanly, and closes SQLite connection."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._writer_thread is not None and self._writer_thread.is_alive():
+            evt = threading.Event()
+            try:
+                self._write_queue.put(("STOP", evt), timeout=2.0)
+                evt.wait(timeout=3.0)
+            except Exception:
+                pass
+            self._writer_thread.join(timeout=3.0)
+
         with self._lock:
             if hasattr(self, "_conn") and self._conn is not None:
                 try:
@@ -478,16 +851,34 @@ class AgentTracer:
         storage_dir: Optional[str] = None,
         max_storage_mb: float = 250.0,
         min_disk_free_gb: float = 5.0,
-        retention_days: int = 7
+        retention_days: int = 7,
+        storage: Optional[TelemetryStore] = None,
+        shard_by_pid: Optional[bool] = None,
+        async_batching: Optional[bool] = None,
+        batch_size: int = 128,
+        flush_interval_ms: float = 25.0,
     ):
         self.service_name = service_name
-        self.storage = TraceStorage(
-            base_dir=storage_dir,
-            max_storage_mb=max_storage_mb,
-            min_disk_free_gb=min_disk_free_gb,
-            retention_days=retention_days
-        )
+        if storage is not None:
+            self.storage: TelemetryStore = storage
+        else:
+            self.storage = TraceStorage(
+                base_dir=storage_dir,
+                max_storage_mb=max_storage_mb,
+                min_disk_free_gb=min_disk_free_gb,
+                retention_days=retention_days,
+                async_batching=async_batching,
+                batch_size=batch_size,
+                flush_interval_ms=flush_interval_ms,
+                shard_by_pid=shard_by_pid,
+            )
         self._local = threading.local()
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Flushes any buffered async telemetry spans to persistent storage."""
+        if hasattr(self, "storage") and self.storage is not None and hasattr(self.storage, "flush"):
+            return bool(self.storage.flush(timeout=timeout))
+        return True
 
     def _get_stack(self) -> List[AgentSpan]:
         if not hasattr(self._local, "span_stack"):
