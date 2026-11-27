@@ -25,12 +25,13 @@ import datetime
 import tempfile
 import threading
 import contextlib
+import contextvars
 import urllib.request
 import urllib.error
 import urllib.parse
 from enum import Enum
 from dataclasses import dataclass, field, asdict
-from typing import Dict, Any, List, Optional, Tuple, Callable, Protocol, runtime_checkable
+from typing import Dict, Any, List, Optional, Tuple, Callable, Protocol, Union, runtime_checkable
 
 ENV_SHARD_BY_PID = "AGENTTRACE_SHARD_BY_PID"
 ENV_ASYNC_BATCHING = "AGENTTRACE_ASYNC_BATCHING"
@@ -135,7 +136,7 @@ class AgentSpan:
             self.status_message = message
 
     def add_event(self, name: str, attributes: Optional[Dict[str, Any]] = None):
-        self.events.append(SpanEvent(name=name, attributes=attributes or {}))
+        self.events.append(SpanEvent(name=name, attributes=dict(attributes) if attributes else {}))
 
     def set_attribute(self, key: str, value: Any):
         self.attributes[key] = value
@@ -166,6 +167,55 @@ class AgentSpan:
             "attributes": self.attributes,
             "events": [e.to_dict() for e in self.events],
         }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "AgentSpan":
+        """Reconstructs an AgentSpan from a persisted TraceStorage/JSONL dictionary."""
+        raw_kind = data.get("kind", SpanKind.INTERNAL)
+        if isinstance(raw_kind, SpanKind):
+            kind = raw_kind
+        else:
+            try:
+                kind = SpanKind(str(raw_kind))
+            except ValueError:
+                kind = SpanKind.INTERNAL
+
+        raw_status = data.get("status", SpanStatus.UNSET)
+        if isinstance(raw_status, SpanStatus):
+            status = raw_status
+        else:
+            try:
+                status = SpanStatus(str(raw_status))
+            except ValueError:
+                status = SpanStatus.UNSET
+
+        parsed_events: List[SpanEvent] = []
+        for ev in (data.get("events") or []):
+            if isinstance(ev, SpanEvent):
+                parsed_events.append(ev)
+            elif isinstance(ev, dict):
+                parsed_events.append(
+                    SpanEvent(
+                        name=str(ev.get("name", "")),
+                        timestamp_ns=int(ev.get("timestamp_ns") or time.time_ns()),
+                        attributes=dict(ev.get("attributes") or {}),
+                    )
+                )
+
+        return cls(
+            name=str(data.get("name", "")),
+            trace_id=str(data.get("trace_id") or generate_trace_id()),
+            span_id=str(data.get("span_id") or generate_span_id()),
+            parent_span_id=data.get("parent_span_id"),
+            kind=kind,
+            start_time_ns=int(data.get("start_time_ns") or time.time_ns()),
+            end_time_ns=int(data["end_time_ns"]) if data.get("end_time_ns") is not None else None,
+            duration_ms=float(data["duration_ms"]) if data.get("duration_ms") is not None else None,
+            status=status,
+            status_message=data.get("status_message"),
+            attributes=dict(data.get("attributes") or {}),
+            events=parsed_events,
+        )
 
 
 # -----------------------------------------------------------------------------
@@ -215,8 +265,8 @@ class TraceStorage:
         candidates = [
             base_dir,
             os.environ.get("AGENTTRACE_DIR"),
-            os.path.join(os.getcwd(), ".agenttrace", "traces"),
             os.path.expanduser("~/.agenttrace/traces"),
+            os.path.join(os.getcwd(), ".agenttrace", "traces"),
         ]
         chosen = None
         for cand in candidates:
@@ -421,18 +471,84 @@ class TraceStorage:
         except Exception as e:
             print(f"[AgentTrace] Pruning error: {e}", file=sys.stderr)
 
+    @staticmethod
+    def _safe_stderr(msg: str):
+        try:
+            print(msg, file=sys.stderr)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _safe_json_dumps(obj: Any) -> str:
+        try:
+            return json.dumps(obj, default=str)
+        except Exception:
+            return json.dumps(repr(obj))
+
+    def _snapshot_span(self, span: AgentSpan) -> Dict[str, Any]:
+        """Snapshots span dicts & serializes JSON payloads on caller thread."""
+        sd = span.to_dict()
+        # Deep-copy scalar/JSON structure via serialization on the caller thread so
+        # later caller mutations or non-str dict keys cannot poison the background writer.
+        try:
+            attrs_json = json.dumps(sd.get("attributes", {}), default=str)
+        except Exception as exc:
+            raise ValueError(f"Unserializable span attributes: {exc}") from exc
+        try:
+            events_json = json.dumps(sd.get("events", []), default=str)
+        except Exception as exc:
+            raise ValueError(f"Unserializable span events: {exc}") from exc
+        try:
+            jsonl_line = json.dumps(sd, default=str) + "\n"
+        except Exception as exc:
+            raise ValueError(f"Unserializable span payload: {exc}") from exc
+
+        snap = dict(sd)
+        snap["attributes"] = json.loads(attrs_json)
+        snap["events"] = json.loads(events_json)
+        snap["_attrs_json"] = attrs_json
+        snap["_events_json"] = events_json
+        snap["_jsonl_line"] = jsonl_line
+        return snap
+
     def _commit_batch(self, span_dicts: List[Dict[str, Any]]):
         if not span_dicts:
             return
 
         # 1. Grouped JSONL appends (1 open+write+close per trace_id per batch)
         grouped_lines: Dict[str, List[str]] = {}
+        rows: List[Tuple[Any, ...]] = []
         for sd in span_dicts:
             tid = str(sd.get("trace_id", ""))
+            jsonl_line = sd.get("_jsonl_line")
+            if jsonl_line is None:
+                jsonl_line = self._safe_json_dumps({k: v for k, v in sd.items() if not str(k).startswith("_")}) + "\n"
+            attrs_json = sd.get("_attrs_json")
+            if attrs_json is None:
+                attrs_json = self._safe_json_dumps(sd.get("attributes", {}))
+            events_json = sd.get("_events_json")
+            if events_json is None:
+                events_json = self._safe_json_dumps(sd.get("events", []))
+
             if _SAFE_TRACE_ID_RE.fullmatch(tid):
-                grouped_lines.setdefault(tid, []).append(json.dumps(sd, default=str) + "\n")
+                grouped_lines.setdefault(tid, []).append(jsonl_line)
             else:
-                print("[AgentTrace] Warning: rejected unsafe trace_id for JSONL write", file=sys.stderr)
+                self._safe_stderr("[AgentTrace] Warning: rejected unsafe trace_id for JSONL write")
+
+            rows.append((
+                sd["span_id"],
+                sd["trace_id"],
+                sd.get("parent_span_id"),
+                sd["name"],
+                sd["kind"],
+                sd["start_time_ns"],
+                sd.get("end_time_ns"),
+                sd.get("duration_ms"),
+                sd["status"],
+                sd.get("status_message"),
+                attrs_json,
+                events_json,
+            ))
 
         for tid, lines in grouped_lines.items():
             jsonl_path = os.path.join(self.base_dir, f"{tid}.jsonl")
@@ -448,27 +564,9 @@ class TraceStorage:
                 finally:
                     os.close(fd)
             except OSError as e:
-                print(f"[AgentTrace] Warning appending JSONL: {e}", file=sys.stderr)
+                self._safe_stderr(f"[AgentTrace] Warning appending JSONL: {e}")
 
         # 2. Single batched BEGIN IMMEDIATE transaction into SQLite WAL
-        rows = [
-            (
-                sd["span_id"],
-                sd["trace_id"],
-                sd.get("parent_span_id"),
-                sd["name"],
-                sd["kind"],
-                sd["start_time_ns"],
-                sd.get("end_time_ns"),
-                sd.get("duration_ms"),
-                sd["status"],
-                sd.get("status_message"),
-                json.dumps(sd.get("attributes", {}), default=str),
-                json.dumps(sd.get("events", []), default=str),
-            )
-            for sd in span_dicts
-        ]
-
         def _do_insert():
             with self._lock:
                 if self._conn is None:
@@ -502,7 +600,7 @@ class TraceStorage:
                 self.stats["batches_committed"] += 1
         except Exception as e:
             self.stats["sqlite_errors"] += 1
-            print(f"[AgentTrace] Warning inserting SQLite batch: {e}", file=sys.stderr)
+            self._safe_stderr(f"[AgentTrace] Warning inserting SQLite batch: {e}")
 
         # 3. Off-path FIFO prune maintenance every 200 spans committed
         self._write_count += len(rows)
@@ -519,63 +617,82 @@ class TraceStorage:
             stop_events: List[threading.Event] = []
 
             try:
-                first = self._write_queue.get(timeout=interval_s)
-            except queue.Empty:
-                continue
-
-            items = [first]
-            # Collect ready batch; if stopping triggered, drain all remaining items in bounded chunks
-            limit = self.batch_size
-            while len(items) < limit:
                 try:
-                    items.append(self._write_queue.get_nowait())
+                    first = self._write_queue.get(timeout=interval_s)
                 except queue.Empty:
-                    break
+                    continue
 
-            for kind, payload in items:
-                if kind == "SPAN":
-                    span_dicts.append(payload)
-                elif kind == "FLUSH":
-                    flush_events.append(payload)
-                elif kind == "STOP":
-                    stopping = True
-                    stop_events.append(payload)
+                items = [first]
+                limit = self.batch_size
+                while len(items) < limit:
+                    try:
+                        items.append(self._write_queue.get_nowait())
+                    except queue.Empty:
+                        break
 
-            if span_dicts:
-                self._commit_batch(span_dicts)
+                for kind, payload in items:
+                    if kind == "SPAN":
+                        span_dicts.append(payload)
+                    elif kind == "FLUSH":
+                        flush_events.append(payload)
+                    elif kind == "STOP":
+                        stopping = True
+                        stop_events.append(payload)
 
-            for ev in flush_events:
-                ev.set()
+                if span_dicts:
+                    try:
+                        self._commit_batch(span_dicts)
+                    except Exception as e:
+                        self.stats["dropped_spans"] += len(span_dicts)
+                        self.stats["sqlite_errors"] += 1
+                        self._safe_stderr(f"[AgentTrace] Writer batch error: {e}")
+            except Exception as e:
+                self.stats["sqlite_errors"] += 1
+                self._safe_stderr(f"[AgentTrace] Writer loop error: {e}")
+            finally:
+                for ev in flush_events:
+                    ev.set()
 
             if stopping:
                 # Drain any remaining queued spans so zero records are dropped on close()
                 while True:
                     rem_spans: List[Dict[str, Any]] = []
                     rem_flushes: List[threading.Event] = []
-                    for _ in range(self.batch_size):
-                        try:
-                            k, p = self._write_queue.get_nowait()
-                        except queue.Empty:
+                    try:
+                        for _ in range(self.batch_size):
+                            try:
+                                k, p = self._write_queue.get_nowait()
+                            except queue.Empty:
+                                break
+                            if k == "SPAN":
+                                rem_spans.append(p)
+                            elif k == "FLUSH":
+                                rem_flushes.append(p)
+                            elif k == "STOP":
+                                stop_events.append(p)
+                        if not rem_spans and not rem_flushes:
                             break
-                        if k == "SPAN":
-                            rem_spans.append(p)
-                        elif k == "FLUSH":
-                            rem_flushes.append(p)
-                        elif k == "STOP":
-                            stop_events.append(p)
-                    if not rem_spans and not rem_flushes:
+                        if rem_spans:
+                            try:
+                                self._commit_batch(rem_spans)
+                            except Exception as e:
+                                self.stats["dropped_spans"] += len(rem_spans)
+                                self.stats["sqlite_errors"] += 1
+                                self._safe_stderr(f"[AgentTrace] Writer drain error: {e}")
+                    except Exception as e:
+                        self.stats["sqlite_errors"] += 1
+                        self._safe_stderr(f"[AgentTrace] Writer drain loop error: {e}")
                         break
-                    if rem_spans:
-                        self._commit_batch(rem_spans)
-                    for ev in rem_flushes:
-                        ev.set()
+                    finally:
+                        for ev in rem_flushes:
+                            ev.set()
                 for ev in stop_events:
                     ev.set()
 
     def record_span(self, span: AgentSpan):
         if self._closed:
             return
-        span_dict = span.to_dict()
+        span_dict = self._snapshot_span(span)
         if not self.async_batching:
             self._commit_batch([span_dict])
             self.stats["enqueued_spans"] += 1
@@ -596,7 +713,7 @@ class TraceStorage:
         if not self.async_batching or self._closed:
             return True
         if self._writer_thread is None or not self._writer_thread.is_alive():
-            return True
+            return False
         evt = threading.Event()
         try:
             self._write_queue.put(("FLUSH", evt), timeout=timeout)
@@ -764,23 +881,39 @@ class OTLPExporter:
     Zero-dependency exporter converting AgentTrace spans into standard OpenTelemetry
     OTLP/HTTP JSON payloads (POST /v1/traces) compatible with Jaeger, Tempo, Honeycomb.
     """
+
+    _SEMCONV_KEY_MAP = {
+        "prompt_tokens": "gen_ai.usage.input_tokens",
+        "completion_tokens": "gen_ai.usage.output_tokens",
+        "gen_ai.usage.prompt_tokens": "gen_ai.usage.input_tokens",
+        "gen_ai.usage.completion_tokens": "gen_ai.usage.output_tokens",
+        "model": "gen_ai.request.model",
+    }
+
     def __init__(self, endpoint_url: str = "http://localhost:4318/v1/traces", service_name: str = "agent-service"):
         self.endpoint_url = endpoint_url
         self.service_name = service_name
 
-    def serialize_spans(self, spans: List[AgentSpan]) -> Dict[str, Any]:
-        """Converts AgentSpans into the official OpenTelemetry OTLP JSON trace envelope."""
+    def serialize_spans(self, spans: List[Union[AgentSpan, Dict[str, Any]]]) -> Dict[str, Any]:
+        """Converts AgentSpans (or stored span dicts) into the official OpenTelemetry OTLP JSON trace envelope."""
         otlp_spans = []
-        for s in spans:
+        for raw_span in spans:
+            s = AgentSpan.from_dict(raw_span) if isinstance(raw_span, dict) else raw_span
+            attrs = s.attributes or {}
             otlp_attrs = []
-            for k, v in s.attributes.items():
+            for k, v in attrs.items():
+                mapped_key = self._SEMCONV_KEY_MAP.get(k, k)
+                if mapped_key != k and mapped_key in attrs:
+                    continue
                 if isinstance(v, bool):
                     val = {"boolValue": v}
-                elif isinstance(v, (int, float)):
+                elif isinstance(v, int):
+                    val = {"intValue": str(v)}
+                elif isinstance(v, float):
                     val = {"doubleValue": float(v)}
                 else:
                     val = {"stringValue": str(v)}
-                otlp_attrs.append({"key": k, "value": val})
+                otlp_attrs.append({"key": mapped_key, "value": val})
 
             otlp_spans.append({
                 "traceId": s.trace_id,
@@ -872,7 +1005,9 @@ class AgentTracer:
                 flush_interval_ms=flush_interval_ms,
                 shard_by_pid=shard_by_pid,
             )
-        self._local = threading.local()
+        self._span_stack_var: contextvars.ContextVar[Tuple[AgentSpan, ...]] = contextvars.ContextVar(
+            f"agenttrace_span_stack_{id(self)}", default=()
+        )
 
     def flush(self, timeout: float = 5.0) -> bool:
         """Flushes any buffered async telemetry spans to persistent storage."""
@@ -881,12 +1016,10 @@ class AgentTracer:
         return True
 
     def _get_stack(self) -> List[AgentSpan]:
-        if not hasattr(self._local, "span_stack"):
-            self._local.span_stack = []
-        return self._local.span_stack
+        return list(self._span_stack_var.get())
 
     def get_current_span(self) -> Optional[AgentSpan]:
-        stack = self._get_stack()
+        stack = self._span_stack_var.get()
         return stack[-1] if stack else None
 
     @contextlib.contextmanager
@@ -907,11 +1040,10 @@ class AgentTracer:
             trace_id=resolved_trace_id,
             parent_span_id=resolved_parent_id,
             kind=kind,
-            attributes=attributes or {}
+            attributes=dict(attributes) if attributes else {}
         )
 
-        stack = self._get_stack()
-        stack.append(span_obj)
+        token = self._span_stack_var.set(self._span_stack_var.get() + (span_obj,))
         try:
             yield span_obj
             span_obj.finish(status=SpanStatus.OK)
@@ -920,7 +1052,13 @@ class AgentTracer:
             span_obj.add_event("exception", {"exception.type": type(e).__name__, "exception.message": str(e)})
             raise
         finally:
-            stack.pop()
+            try:
+                self._span_stack_var.reset(token)
+            except ValueError:
+                cur = self._span_stack_var.get()
+                if span_obj in cur:
+                    idx = len(cur) - 1 - cur[::-1].index(span_obj)
+                    self._span_stack_var.set(cur[:idx] + cur[idx + 1:])
             try:
                 self.storage.record_span(span_obj)
             except Exception as rec_err:
@@ -1140,3 +1278,11 @@ def evaluate_trajectory_gate(
         "latency_ratio": round(latency_ratio, 3),
         "verdict": "MERGE_APPROVED" if passed else "REGRESSION_DETECTED_BLOCKED"
     }
+
+
+if __name__ == "__main__":
+    try:
+        from .cli import main as _cli_main
+    except ImportError:
+        from cli import main as _cli_main
+    _cli_main()

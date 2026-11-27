@@ -28,24 +28,30 @@ traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
 | **`AGENT`** | High-level autonomous agent loop / multi-turn session | Root (`None`) | `agent.name`, `agent.goal`, `agent.max_turns` |
 | **`ROUTER`** | Gateways, fast-path classifiers, budget checks | `AGENT` | `tier`, `cost_usd`, `budget_remaining`, `overhead_ms` |
 | **`TOOL`** | Discrete tool invocation (MCP, stdio, HTTP, CLI) | `AGENT` | `tool.name`, `tool.transport`, `tool.exit_code`, `tool.latency_ms` |
-| **`LLM`** | Upstream inference completion request | `AGENT` or `ROUTER` | `gen_ai.system`, `gen_ai.request.model`, `prompt_tokens`, `completion_tokens` |
+| **`LLM`** | Upstream inference completion request | `AGENT` or `ROUTER` | `gen_ai.system`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens` |
 | **`INTERNAL`** | Sub-step pipeline operation | Any | Custom attributes |
 
 ---
 
 ## 4. OpenTelemetry (OTel) Semantic Mapping
 
-AgentTrace maps span attributes directly to the OpenTelemetry GenAI Semantic Conventions:
+`OTLPExporter.serialize_spans` exports canonical OpenTelemetry GenAI Semantic Convention attributes (translating shorthand aliases `prompt_tokens`/`completion_tokens`/`model` and legacy `gen_ai.usage.prompt_tokens`/`completion_tokens` automatically, and encoding integer token counts as OTLP `intValue` while floats encode as `doubleValue`):
 * `gen_ai.system`: `"openai"`, `"anthropic"`, `"google"`, `"hypergate"`
 * `gen_ai.request.model`: Model identifier (`"gpt-4o"`, `"o3-mini"`)
-* `gen_ai.usage.prompt_tokens`: Input token count
-* `gen_ai.usage.completion_tokens`: Output token count
-* `gen_ai.client.token.cost`: Exact dollar cost calculated deterministically
+* `gen_ai.usage.input_tokens`: Input token count (`intValue`; aliases `prompt_tokens` and `gen_ai.usage.prompt_tokens` map automatically)
+* `gen_ai.usage.output_tokens`: Output token count (`intValue`; aliases `completion_tokens` and `gen_ai.usage.completion_tokens` map automatically)
+* `gen_ai.client.token.cost`: Deterministic dollar cost (**AgentTrace extension attribute**)
 * `tool.name`: Name of tool executed
 * `tool.transport`: Protocol (`"zeromcp_stdio"`, `"http"`, `"direct"`)
 
 ---
 
 ## 5. Storage Layout & Persistence Invariant
-* **Raw Stream**: `~/.agenttrace/traces/{trace_id}.jsonl` (append-only JSON Lines, sub-millisecond flushes).
-* **Relational Ledger**: `~/.agenttrace/traces/agenttrace.db` (SQLite with `idx_spans_trace`).
+* **Directory Resolution Order**:
+  1. Explicit `base_dir` argument (or CLI `--storage-dir <dir>`).
+  2. `$AGENTTRACE_DIR` environment variable.
+  3. `~/.agenttrace/traces` (default user-home location).
+  4. `<cwd>/.agenttrace/traces` (if user home is unavailable or unverified).
+  5. Private temporary fallback (`tempfile.mkdtemp(prefix="agenttrace_traces_")`).
+* **Raw Stream**: `<storage_dir>/{trace_id}.jsonl` (append-only JSON Lines, `0o600` file permissions).
+* **Relational Ledger**: `<storage_dir>/agenttrace.db` (SQLite WAL with `idx_spans_trace`), or `<storage_dir>/agenttrace_pid_<pid>.db` when `AGENTTRACE_SHARD_BY_PID=1` (`shard_by_pid=True`). Users opting into repository-local traces should add `.agenttrace/` to `.gitignore`.

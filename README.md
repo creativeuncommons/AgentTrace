@@ -142,7 +142,11 @@ cd agenttrace-rs && cargo build --release
 
 ## 🚀 Quick Example
 
+*(Run from the repository root with `PYTHONPATH=agenttrace-py` or after installing locally):*
+
 ```python
+import sys
+sys.path.insert(0, "agenttrace-py")
 from agenttrace import get_tracer, SpanKind
 
 tracer = get_tracer(service_name="analyst-agent")
@@ -159,7 +163,9 @@ with tracer.span("agent.loop", kind=SpanKind.AGENT) as root:
 ### Render Execution Tree via CLI
 
 ```bash
-python3 -m agenttrace --tree <trace_id>
+python3 agenttrace-py/cli.py --tree <trace_id>
+# Or with module execution:
+PYTHONPATH=agenttrace-py python3 -m agenttrace --tree <trace_id>
 ```
 
 ```text

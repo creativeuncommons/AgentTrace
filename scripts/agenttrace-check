@@ -48,6 +48,54 @@ def audit_rust_crate():
     return True
 
 
+def _load_trace(path: str):
+    """Loads a JSON object/array or multi-line JSONL trace file safely without raw tracebacks."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = f.read()
+    except OSError as exc:
+        print(f"❌ Could not read trace file {path}: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    stripped = raw.strip()
+    if not stripped:
+        print(f"❌ Could not parse {path} as JSON or JSONL: empty file", file=sys.stderr)
+        sys.exit(2)
+
+    try:
+        if path.lower().endswith(".jsonl"):
+            raise json.JSONDecodeError("Force JSONL line-by-line parse", stripped, 0)
+        data = json.loads(stripped)
+        if isinstance(data, list):
+            return {"steps": data}
+        if isinstance(data, dict) and "steps" not in data and "name" in data:
+            return {"steps": [data]}
+        return data
+    except json.JSONDecodeError as first_err:
+        lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+        if len(lines) <= 1 and not path.lower().endswith(".jsonl"):
+            print(
+                f"❌ Could not parse {path} as JSON or JSONL: {first_err.msg} "
+                f"(line {first_err.lineno}, col {first_err.colno})",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        records = []
+        for idx, line in enumerate(lines, 1):
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as line_err:
+                print(
+                    f"❌ Could not parse {path} as JSON or JSONL: line {idx} col {line_err.colno}: {line_err.msg}",
+                    file=sys.stderr,
+                )
+                sys.exit(2)
+            records.append(obj)
+        if len(records) == 1 and isinstance(records[0], dict) and "steps" in records[0]:
+            return records[0]
+        return {"steps": records}
+
+
 def main():
     parser = argparse.ArgumentParser(description="AgentTrace Golden-Path Trajectory Grader for CI/CD")
     parser.add_argument("--audit", action="store_true", help="Audit dependencies and Rust crate conformance")
@@ -86,14 +134,11 @@ def main():
         print(f"❌ Golden trace file not found: {args.golden}", file=sys.stderr)
         sys.exit(2)
 
-    with open(args.actual, "r", encoding="utf-8") as f:
-        actual_data = json.load(f)
-    with open(args.golden, "r", encoding="utf-8") as f:
-        golden_data = json.load(f)
-
-    # Normalize if steps is array directly
-    if isinstance(actual_data, list): actual_data = {"steps": actual_data}
-    if isinstance(golden_data, list): golden_data = {"steps": golden_data}
+    actual_data = _load_trace(args.actual)
+    golden_data = _load_trace(args.golden)
+    if not isinstance(actual_data, dict) or not isinstance(golden_data, dict):
+        print("❌ Trace payloads must be JSON objects or arrays of step objects.", file=sys.stderr)
+        sys.exit(2)
 
     res = evaluate_trajectory_gate(
         actual_data, golden_data,

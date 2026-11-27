@@ -28,27 +28,40 @@ def print_trace_tree(storage: TraceStorage, trace_id: str):
     print(f"🌲 AgentTrace Execution Tree: {trace_id}")
     print(f"================================================================================")
 
-    # Build parent -> children map
+    # Build parent -> children map; promote spans with missing/remote/unfinished parents to root
+    span_ids = {s.get("span_id") for s in spans if s.get("span_id")}
     children_map = {}
     root_spans = []
     for s in spans:
         pid = s.get("parent_span_id")
-        if not pid or pid == "":
+        if not pid or pid == "" or pid not in span_ids:
             root_spans.append(s)
         else:
             children_map.setdefault(pid, []).append(s)
 
-    def render_node(span, prefix="", is_last=True):
+    rendered_ids = set()
+
+    def render_node(span, prefix="", is_last=True, is_orphan_root=False):
+        sid = span.get("span_id")
+        if sid and sid in rendered_ids:
+            return
+        if sid:
+            rendered_ids.add(sid)
+
         connector = "└── " if is_last else "├── "
         status_icon = "✅" if span.get("status") == "OK" else "🛑"
         kind_badge = f"[{span.get('kind')}]"
-        duration_str = f"({span.get('duration_ms', 0):.2f} ms)" if span.get("duration_ms") else ""
+        duration_str = f"({span.get('duration_ms', 0):.2f} ms)" if span.get("duration_ms") is not None else ""
 
         print(f"{prefix}{connector}{status_icon} {kind_badge} {span.get('name')} {duration_str}")
 
+        attr_prefix = prefix + ("    " if is_last else "│   ")
+        pid = span.get("parent_span_id")
+        if is_orphan_root and pid:
+            print(f"{attr_prefix}  ⤴ (parent {pid} not in local store: remote or unfinished)")
+
         # Print salient attributes
         attrs = span.get("attributes", {})
-        attr_prefix = prefix + ("    " if is_last else "│   ")
         if attrs:
             for k in ["tool.name", "tool.transport", "agent.name", "model", "gen_ai.request.model", "tier"]:
                 if k in attrs:
@@ -59,12 +72,22 @@ def print_trace_tree(storage: TraceStorage, trace_id: str):
         for e in events:
             print(f"{attr_prefix}  ⚡ Event: {e.get('name')}")
 
-        children = children_map.get(span.get("span_id"), [])
+        children = children_map.get(sid, [])
         for i, child in enumerate(children):
-            render_node(child, prefix + ("    " if is_last else "│   "), i == len(children) - 1)
+            render_node(child, prefix + ("    " if is_last else "│   "), i == len(children) - 1, False)
 
     for i, root in enumerate(root_spans):
-        render_node(root, is_last=(i == len(root_spans) - 1))
+        pid = root.get("parent_span_id")
+        render_node(root, is_last=(i == len(root_spans) - 1), is_orphan_root=bool(pid and pid not in span_ids))
+
+    if len(rendered_ids) < len(spans):
+        unvisited = [s for s in spans if s.get("span_id") not in rendered_ids]
+        print(
+            f"[AgentTrace] Warning: {len(spans) - len(rendered_ids)} span(s) were outside the root hierarchy",
+            file=sys.stderr,
+        )
+        for i, orphan in enumerate(unvisited):
+            render_node(orphan, is_last=(i == len(unvisited) - 1), is_orphan_root=True)
 
     print("=" * 80 + "\n")
 
@@ -96,7 +119,7 @@ def print_traces_list(storage: TraceStorage, limit: int = 50):
 def main():
     parser = argparse.ArgumentParser(description="AgentTrace CLI Inspection Tool")
     parser.add_argument("--trace", "-t", help="Trace ID to view execution tree")
-    parser.add_argument("--tree", action="store_true", help="Display ASCII tree view")
+    parser.add_argument("--tree", nargs="?", const="__LATEST__", metavar="TRACE_ID", help="Display ASCII tree view (optional TRACE_ID; defaults to latest trace)")
     parser.add_argument("--list", "-l", action="store_true", help="List recent agent traces")
     parser.add_argument("--storage-dir", help="Custom trace directory")
     parser.add_argument("--limit", type=int, default=50, help="Max traces to list")
@@ -106,6 +129,15 @@ def main():
 
     if args.trace:
         print_trace_tree(storage, args.trace)
+    elif args.tree is not None:
+        tid = args.tree
+        if tid == "__LATEST__":
+            recent = storage.list_traces(limit=1)
+            if not recent:
+                print("ℹ️ No agent traces recorded yet.")
+                return
+            tid = recent[0]["trace_id"]
+        print_trace_tree(storage, tid)
     elif args.list:
         print_traces_list(storage, limit=args.limit)
     else:

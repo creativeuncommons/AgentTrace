@@ -62,11 +62,33 @@ class TestOTLPExporter(unittest.TestCase):
         self.assertEqual(otlp_span["traceId"], trace_id)
         self.assertEqual(otlp_span["name"], "llm.generate")
 
-        # Verify attributes conversion
+        # Verify attributes conversion (integers map to intValue; legacy prompt_tokens maps to input_tokens)
         span_attrs = {a["key"]: a["value"] for a in otlp_span["attributes"]}
         self.assertEqual(span_attrs["gen_ai.system"]["stringValue"], "openai")
         self.assertEqual(span_attrs["is_cached"]["boolValue"], False)
-        self.assertEqual(span_attrs["gen_ai.usage.prompt_tokens"]["doubleValue"], 150.0)
+        self.assertEqual(span_attrs["gen_ai.usage.input_tokens"]["intValue"], "150")
+        self.assertEqual(span_attrs["cost_usd"]["doubleValue"], 0.00015)
+
+    def test_otlp_accepts_dicts_from_dict_and_shorthand_semconv_aliases(self):
+        trace_id = generate_trace_id()
+        sp = AgentSpan(
+            name="agent.chat",
+            trace_id=trace_id,
+            kind=SpanKind.LLM,
+            attributes={"model": "gpt-4o", "prompt_tokens": 42, "completion_tokens": 18},
+        )
+        sp.finish(status=SpanStatus.OK)
+        raw_dict = sp.to_dict()
+        rebuilt = AgentSpan.from_dict(raw_dict)
+        self.assertEqual(rebuilt.trace_id, trace_id)
+        self.assertEqual(rebuilt.kind, SpanKind.LLM)
+
+        payload_from_dict = self.exporter.serialize_spans([raw_dict])
+        otlp_span = payload_from_dict["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+        attrs = {a["key"]: a["value"] for a in otlp_span["attributes"]}
+        self.assertEqual(attrs["gen_ai.request.model"]["stringValue"], "gpt-4o")
+        self.assertEqual(attrs["gen_ai.usage.input_tokens"]["intValue"], "42")
+        self.assertEqual(attrs["gen_ai.usage.output_tokens"]["intValue"], "18")
 
 
 if __name__ == "__main__":

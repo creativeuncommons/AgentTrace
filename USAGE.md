@@ -15,9 +15,11 @@ AgentTrace is built around three core architectural pillars:
 
 ## 1. Quickstart
 
-No external packages needed (`pip install` nothing). Pure standard library.
+No external packages needed (`pip install` nothing). Pure standard library — execute directly from the repository root with `PYTHONPATH=agenttrace-py` (or add `agenttrace-py` to `sys.path`):
 
 ```python
+import sys
+sys.path.insert(0, "agenttrace-py")
 from agenttrace import get_tracer, SpanKind
 
 tracer = get_tracer(service_name="researcher-agent")
@@ -69,10 +71,13 @@ run_agent()
 
 ```bash
 # List recent agent traces
-python3 -m agenttrace --list
+python3 agenttrace-py/cli.py --list
 
-# Render ASCII execution tree
-python3 -m agenttrace --tree <trace_id>
+# Render ASCII execution tree (defaults to latest trace if TRACE_ID is omitted)
+python3 agenttrace-py/cli.py --tree <trace_id>
+
+# Alternative module invocation from repository root
+PYTHONPATH=agenttrace-py python3 -m agenttrace --tree <trace_id>
 ```
 
 Example output:
@@ -94,17 +99,19 @@ Example output:
 ## 4. Exporting to OpenTelemetry Collectors (Jaeger, Tempo, Honeycomb)
 
 ```python
-from agenttrace import get_tracer, OTLPExporter
+from agenttrace import get_tracer, OTLPExporter, AgentSpan
 
 tracer = get_tracer()
 storage = tracer.storage
 
-# Retrieve spans for a trace
-spans = [
-    # ... AgentSpans
-]
+# Retrieve persisted spans for the latest trace and reconstruct AgentSpan objects
+traces = storage.list_traces(limit=1)
+spans = (
+    [AgentSpan.from_dict(d) for d in storage.get_trace_spans(traces[0]["trace_id"])]
+    if traces else []
+)
 
-# Export to any standard OpenTelemetry endpoint over HTTP
+# Export to any standard OpenTelemetry endpoint over HTTP (serialize_spans also accepts stored dicts directly)
 exporter = OTLPExporter(endpoint_url="http://localhost:4318/v1/traces", service_name="my-agent")
 success = exporter.export(spans)
 print("Exported to OTel:", success)
