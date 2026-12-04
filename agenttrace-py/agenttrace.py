@@ -57,9 +57,56 @@ def format_traceparent(trace_id: str, span_id: str, sampled: bool = True) -> str
     return f"00-{trace_id.lower():0>32}-{span_id.lower():0>16}-{flags}"
 
 
+_VERSION_FLAGS_HEX_RE = re.compile(r"^[0-9a-f]{2}$")
 _TRACE_HEX_RE = re.compile(r"^[0-9a-f]{32}$")
 _SPAN_HEX_RE = re.compile(r"^[0-9a-f]{16}$")
+_ZERO_TRACE_ID = "0" * 32
+_ZERO_SPAN_ID = "0" * 16
 _SAFE_TRACE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _sanitize_trace_value(
+    val: Any,
+    *,
+    _depth: int = 0,
+    _seen: Optional[set] = None,
+    _max_depth: int = 16,
+    _max_str: int = 65536,
+) -> Any:
+    """Normalizes span attributes/events safely with depth & cycle guards so unserializable values never drop spans."""
+    if val is None or isinstance(val, (bool, int)):
+        return val
+    if isinstance(val, float):
+        return val if (val == val and abs(val) != float("inf")) else str(val)
+    if isinstance(val, str):
+        return val if len(val) <= _max_str else val[:_max_str] + "...[truncated]"
+    if _depth >= _max_depth:
+        return "[MAX_DEPTH]"
+    seen = set() if _seen is None else _seen
+    if isinstance(val, dict):
+        oid = id(val)
+        if oid in seen:
+            return "[CIRCULAR_REF]"
+        next_seen = seen | {oid}
+        return {
+            str(k)[:512]: _sanitize_trace_value(v, _depth=_depth + 1, _seen=next_seen, _max_depth=_max_depth, _max_str=_max_str)
+            for k, v in list(val.items())[:256]
+        }
+    if isinstance(val, (list, tuple)):
+        oid = id(val)
+        if oid in seen:
+            return "[CIRCULAR_REF]"
+        next_seen = seen | {oid}
+        return [
+            _sanitize_trace_value(item, _depth=_depth + 1, _seen=next_seen, _max_depth=_max_depth, _max_str=_max_str)
+            for item in list(val)[:512]
+        ]
+    try:
+        s = str(val)
+    except Exception:
+        return "[UNREPRESENTABLE]"
+    return s if len(s) <= _max_str else s[:_max_str] + "...[truncated]"
+
 
 def take_bounded_slice(data: Any, max_len: int = 100_000) -> Any:
     """Bounded stream slice preventing memory exhaustion from unbounded telemetry frames."""
@@ -69,13 +116,22 @@ def take_bounded_slice(data: Any, max_len: int = 100_000) -> Any:
 
 
 def parse_traceparent(header: str) -> Optional[Tuple[str, str, str, str]]:
-    """Parses W3C traceparent header into (version, trace_id, parent_span_id, flags)."""
-    if not header or not isinstance(header, str):
+    """Parses strict RFC W3C traceparent header into (version, trace_id, parent_span_id, flags)."""
+    if not header or not isinstance(header, str) or len(header) > 128 or "\r" in header or "\n" in header:
         return None
     parts = header.strip().split("-")
-    if len(parts) == 4 and _TRACE_HEX_RE.fullmatch(parts[1].lower()) and _SPAN_HEX_RE.fullmatch(parts[2].lower()):
-        return parts[0], parts[1].lower(), parts[2].lower(), parts[3]
-    return None
+    if len(parts) != 4:
+        return None
+    ver, tid, sid, flags = (p.lower() for p in parts)
+    if not _VERSION_FLAGS_HEX_RE.fullmatch(ver) or ver == "ff":
+        return None
+    if not _VERSION_FLAGS_HEX_RE.fullmatch(flags):
+        return None
+    if not _TRACE_HEX_RE.fullmatch(tid) or tid == _ZERO_TRACE_ID:
+        return None
+    if not _SPAN_HEX_RE.fullmatch(sid) or sid == _ZERO_SPAN_ID:
+        return None
+    return ver, tid, sid, flags
 
 
 class SpanKind(str, Enum):
@@ -424,11 +480,14 @@ class TraceStorage:
             now = time.time()
 
             for entry in os.scandir(self.base_dir):
-                if entry.is_file():
-                    st_stat = entry.stat()
-                    total_size += st_stat.st_size
-                    if entry.name.endswith(".jsonl"):
-                        jsonl_files.append((st_stat.st_mtime, entry.path, entry.name[:-6]))
+                try:
+                    if entry.is_file():
+                        st_stat = entry.stat()
+                        total_size += st_stat.st_size
+                        if entry.name.endswith(".jsonl"):
+                            jsonl_files.append((st_stat.st_mtime, entry.path, entry.name[:-6]))
+                except OSError:
+                    continue
 
             # Prune if exceeding quota or older than retention
             if total_size > self.max_storage_bytes or any((now - mtime) > self.retention_seconds for mtime, _, _ in jsonl_files):
@@ -486,22 +545,15 @@ class TraceStorage:
             return json.dumps(repr(obj))
 
     def _snapshot_span(self, span: AgentSpan) -> Dict[str, Any]:
-        """Snapshots span dicts & serializes JSON payloads on caller thread."""
+        """Snapshots span dicts & serializes JSON payloads safely on caller thread."""
         sd = span.to_dict()
-        # Deep-copy scalar/JSON structure via serialization on the caller thread so
-        # later caller mutations or non-str dict keys cannot poison the background writer.
-        try:
-            attrs_json = json.dumps(sd.get("attributes", {}), default=str)
-        except Exception as exc:
-            raise ValueError(f"Unserializable span attributes: {exc}") from exc
-        try:
-            events_json = json.dumps(sd.get("events", []), default=str)
-        except Exception as exc:
-            raise ValueError(f"Unserializable span events: {exc}") from exc
-        try:
-            jsonl_line = json.dumps(sd, default=str) + "\n"
-        except Exception as exc:
-            raise ValueError(f"Unserializable span payload: {exc}") from exc
+        safe_attrs = _sanitize_trace_value(sd.get("attributes", {}))
+        safe_events = _sanitize_trace_value(sd.get("events", []))
+        sd["attributes"] = safe_attrs
+        sd["events"] = safe_events
+        attrs_json = json.dumps(safe_attrs, default=str)
+        events_json = json.dumps(safe_events, default=str)
+        jsonl_line = json.dumps(sd, default=str) + "\n"
 
         snap = dict(sd)
         snap["attributes"] = json.loads(attrs_json)

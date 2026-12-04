@@ -187,6 +187,16 @@ Assert agent trajectory conformance in CI pipelines:
 python3 scripts/agenttrace-check --actual actual.json --golden golden.json --max-dist 0
 ```
 
+### Reproducible Stress & Security Verification
+
+Verified across both **Apple Silicon (`macOS arm64`)** and **Colab `Linux x86_64` (`Python 3.13.16`)** (`50,000`-span multi-process WAL flood, W3C `traceparent` header fuzzing, and circular attribute safety):
+- **`macOS arm64`:** [STRESS_AND_SECURITY_REPORT.md](benchmarks/STRESS_AND_SECURITY_REPORT.md) / [stress_security_receipt.json](benchmarks/stress_security_receipt.json) — `8/8` blocked (`0` fails); `41,177.7` shared / `111,349.8` PID-sharded spans/s, `50,000/50,000` committed, `0` drops.
+- **`Linux x86_64`:** [LINUX_X86_64_STRESS_REPORT.md](benchmarks/LINUX_X86_64_STRESS_REPORT.md) / [linux_x86_64_receipt.json](benchmarks/linux_x86_64_receipt.json) — `8/8` blocked (`0` fails); `34,255.6` shared / `52,192.9` PID-sharded spans/s, `50,000/50,000` committed, `0` drops.
+
+```bash
+python3 benchmarks/stress_and_security.py
+```
+
 ---
 
 ## 📄 License

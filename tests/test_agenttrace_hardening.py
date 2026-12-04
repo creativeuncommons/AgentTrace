@@ -233,6 +233,26 @@ class TestAgentTraceHardening(unittest.TestCase):
         finally:
             storage.close()
 
+    def test_strict_w3c_traceparent_and_circular_attributes(self):
+        from agenttrace import parse_traceparent, generate_trace_id
+        self.assertIsNone(parse_traceparent(f"00-{'0'*32}-{'a'*16}-01"))
+        self.assertIsNone(parse_traceparent(f"00-{'a'*32}-{'0'*16}-01"))
+        self.assertIsNone(parse_traceparent(f"ff-{'a'*32}-{'b'*16}-01"))
+        self.assertIsNone(parse_traceparent(f"00-{'a'*32}-{'b'*16}-01\r\nX: 1"))
+
+        tracer = AgentTracer(service_name="circ-test", storage_dir=self.test_dir, async_batching=False)
+        try:
+            circ = {}
+            circ["self"] = circ
+            tid = generate_trace_id()
+            with tracer.span("circ.op", trace_id=tid) as sp:
+                sp.set_attribute("loop", circ)
+            spans = tracer.storage.get_trace_spans(tid)
+            self.assertEqual(len(spans), 1)
+            self.assertEqual(spans[0]["attributes"]["loop"]["self"], "[CIRCULAR_REF]")
+        finally:
+            tracer.close()
+
 
 if __name__ == "__main__":
     unittest.main()

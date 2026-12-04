@@ -1,0 +1,116 @@
+{
+  "package": "AgentTrace",
+  "metadata": {
+    "timestamp_utc": "2026-12-04T00:22:27.533496+00:00",
+    "git_sha": "workspace",
+    "platform": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "machine": "x86_64",
+    "cpu_count": 12,
+    "python_version": "3.13.16",
+    "peak_rss_mb": 109.64,
+    "quick": false,
+    "total_elapsed_s": 3.754
+  },
+  "stress": {
+    "shared_db": {
+      "processes": 8,
+      "target_spans": 50000,
+      "committed": 50000,
+      "dropped": 0,
+      "sqlite_errors": 0,
+      "reader_errors": 0,
+      "queried_rows": 50000,
+      "wal_bytes": 86693072,
+      "elapsed_s": 1.46,
+      "throughput_spans_per_sec": 34255.6,
+      "passed": true
+    },
+    "pid_sharded": {
+      "processes": 8,
+      "target_spans": 50000,
+      "committed": 50000,
+      "dropped": 0,
+      "sqlite_errors": 0,
+      "reader_errors": 0,
+      "queried_rows": 50000,
+      "wal_bytes": 17365960,
+      "elapsed_s": 0.958,
+      "throughput_spans_per_sec": 52192.9,
+      "passed": true
+    },
+    "passed": true
+  },
+  "exploits": [
+    {
+      "id": "AT-SEC-01",
+      "category": "W3C_HeaderFuzz",
+      "attack_vector": "All-zero W3C trace_id",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "parse_traceparent -> None",
+      "latency_ms": 0.025
+    },
+    {
+      "id": "AT-SEC-02",
+      "category": "W3C_HeaderFuzz",
+      "attack_vector": "All-zero W3C parent_span_id",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "parse_traceparent -> None",
+      "latency_ms": 0.009
+    },
+    {
+      "id": "AT-SEC-03",
+      "category": "W3C_HeaderFuzz",
+      "attack_vector": "Reserved version ff rejected",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "parse_traceparent -> None",
+      "latency_ms": 0.004
+    },
+    {
+      "id": "AT-SEC-04",
+      "category": "W3C_HeaderFuzz",
+      "attack_vector": "CRLF header injection in traceparent",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "parse_traceparent -> None",
+      "latency_ms": 0.001
+    },
+    {
+      "id": "AT-SEC-05",
+      "category": "W3C_HeaderFuzz",
+      "attack_vector": "Oversized 50 KB traceparent string",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "parse_traceparent -> None",
+      "latency_ms": 0.001
+    },
+    {
+      "id": "AT-SEC-06",
+      "category": "W3C_HeaderFuzz",
+      "attack_vector": "extract_trace_headers rejects spoofed/CRLF traceparent",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "extract -> (None, None)",
+      "latency_ms": 10.384
+    },
+    {
+      "id": "AT-SEC-07",
+      "category": "AttributeBombDoS",
+      "attack_vector": "300KB string + circular dict + SQLi in span attributes",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "persisted_spans=1",
+      "latency_ms": 1.978
+    },
+    {
+      "id": "AT-SEC-08",
+      "category": "StateIntegrity",
+      "attack_vector": "Caller dict mutation post-span cannot corrupt stored telemetry",
+      "classification": "BLOCKED_BY_DEFAULT",
+      "details": "stored={'secret': 'original'}",
+      "latency_ms": 0.655
+    }
+  ],
+  "security_summary": {
+    "total": 8,
+    "blocked": 8,
+    "known_boundary": 0,
+    "vulnerabilities_failed": 0
+  },
+  "overall_passed": true
+}
