@@ -104,8 +104,10 @@ class TestAgentTraceHardening(unittest.TestCase):
         old_cwd = os.getcwd()
         old_env = os.environ.pop("AGENTTRACE_DIR", None)
         old_home = os.environ.get("HOME")
+        old_userprofile = os.environ.get("USERPROFILE")
         try:
             os.environ["HOME"] = str(fake_home)
+            os.environ["USERPROFILE"] = str(fake_home)
             os.chdir(str(fake_cwd))
             st = TraceStorage(async_batching=False)
             try:
@@ -119,6 +121,12 @@ class TestAgentTraceHardening(unittest.TestCase):
             os.chdir(old_cwd)
             if old_home is not None:
                 os.environ["HOME"] = old_home
+            else:
+                os.environ.pop("HOME", None)
+            if old_userprofile is not None:
+                os.environ["USERPROFILE"] = old_userprofile
+            else:
+                os.environ.pop("USERPROFILE", None)
             if old_env is not None:
                 os.environ["AGENTTRACE_DIR"] = old_env
 
@@ -133,6 +141,8 @@ class TestAgentTraceHardening(unittest.TestCase):
             [sys.executable, str(PY_DIR / "cli.py"), "--storage-dir", self.test_dir, "--tree", tid],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(cli_res.returncode, 0, cli_res.stderr)
@@ -146,6 +156,8 @@ class TestAgentTraceHardening(unittest.TestCase):
             env=env,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(mod_res.returncode, 0, mod_res.stderr)
@@ -165,6 +177,8 @@ class TestAgentTraceHardening(unittest.TestCase):
             [sys.executable, check_script, "--actual", str(actual_jsonl), "--golden", str(golden)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
@@ -174,6 +188,8 @@ class TestAgentTraceHardening(unittest.TestCase):
             [sys.executable, check_script, "--actual", str(bad_json), "--golden", str(golden)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=False,
         )
         self.assertEqual(bad_res.returncode, 2)
