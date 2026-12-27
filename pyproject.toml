@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "creativeuncommons-agenttrace"
+version = "2.0.0"
+authors = [{ name = "J.C. Van Ocker", email = "jc@creativeuncommonssoftware.com" }]
+description = "Zero-dependency W3C traceparent distributed tracing, SQLite span storage, and OTLP/HTTP v2 exporter for AI agents."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT OR Apache-2.0" }
+dependencies = []
+
+[project.urls]
+Homepage = "https://creativeuncommonssoftware.com/zerostack/"
+Repository = "https://github.com/creativeuncommons/AgentTrace.git"
+Issues = "https://github.com/creativeuncommons/AgentTrace/issues"
+
+[project.scripts]
+agenttrace = "agenttrace.cli:main"
+
+[tool.setuptools]
+packages = ["agenttrace"]
+
+[tool.setuptools.package-dir]
+agenttrace = "agenttrace-py"
