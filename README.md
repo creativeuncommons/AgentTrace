@@ -87,6 +87,20 @@ flowchart TD
 | **[🚪 HyperGate](https://github.com/creativeuncommons/HyperGate)** | **Inference Router & Tool Pruner** | Sub-millisecond BM25 inverted index tool pruner, System-1 classifier, and budget kill-switch. | Shrinks 500+ tool schemas down to relevant sets in $<1\text{ms}$ (saving $70\text{--}90\%$ context tokens) and hard-stops runaway agent spend. |
 | **[🔌 ZeroMCP](https://github.com/creativeuncommons/ZeroMCP)** | **Tool Protocol & CAS Engine** | Zero-dependency Model Context Protocol (MCP) runtime (stdio/SSE) with CAS storage. | High-speed ($<25\text{µs}$) tool execution; automatically offloads megabyte tool outputs to CAS so the LLM context never blows up. |
 | **[🌲 AgentTrace](https://github.com/creativeuncommons/AgentTrace)** | **Distributed Telemetry & Auditing** *(This Package)* | W3C traceparent context propagation, GenAI semantic conventions, and native OTLP export. | Provides distributed end-to-end trace trees of every state change, redaction event, prompt token cost, and tool execution. |
+| **[🔒 ZeroGuard](https://github.com/creativeuncommons/ZeroGuard)** | **Deterministic Policy Firewall** | Sub-millisecond shell argv lexer, `AGENTS.md` linter, killswitch, and surrogate egress blocking. | Tags spans with `policy.decision`, `policy.rule_id`, and `policy.risk_score` for full compliance lineage. |
+
+### Standalone `v2.0.0` Quickstart (`OTLPHTTPExporterV2` — No Full ZeroStack Required)
+
+Use `AgentTrace` alone (`PYTHONPATH=agenttrace-py`, `0` third-party Python deps) to export `/v1/logs` and `/v1/traces` directly to any local or enterprise OpenTelemetry Collector with redirects disabled, strict JSON parsing, `partialSuccess` handling, and `INVALID_ACK` classification:
+
+```bash
+PYTHONPATH=agenttrace-py python3 -c '
+from otlp_exporter_v2 import OTLPHTTPExporterV2, classify_otlp_response
+print(classify_otlp_response(200, rejected_count=1, sent_count=5))
+'
+```
+
+> **Common 2-Package Pairing:** Pair **AgentTrace + [ZeroLoop](https://github.com/creativeuncommons/ZeroLoop)** (durable audit outbox + OTLP/HTTP export). Need the full 6-engine stack? See [ZeroStack](https://github.com/creativeuncommons/ZeroStack).
 
 ---
 
