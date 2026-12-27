@@ -15,6 +15,14 @@ from .agenttrace import (
     format_traceparent,
     parse_traceparent,
 )
+from .otlp_exporter_v2 import (
+    OTLPDisposition,
+    OTLPExportResult,
+    classify_otlp_response,
+    build_otlp_logs_payload,
+    build_otlp_traces_payload,
+    OTLPHTTPExporterV2,
+)
 
 __all__ = [
     "AgentTracer",
@@ -29,4 +37,10 @@ __all__ = [
     "generate_span_id",
     "format_traceparent",
     "parse_traceparent",
+    "OTLPDisposition",
+    "OTLPExportResult",
+    "classify_otlp_response",
+    "build_otlp_logs_payload",
+    "build_otlp_traces_payload",
+    "OTLPHTTPExporterV2",
 ]

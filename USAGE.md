@@ -1,5 +1,7 @@
 # AgentTrace Integration Manual
 
+> **v2.0 Gate G4 Addition (`otlp_exporter_v2.py`):** Native stdlib OTLP/HTTP JSON exporter (`OTLPHTTPExporterV2`) for `/v1/logs` and `/v1/traces` with redirects disabled, strict duplicate-key/non-finite JSON parsing, exact OTLP spec retry codes (`{408, 429, 502, 503, 504}` + `0`), `INVALID_ACK` for malformed/truncated 2xx responses, `headers_fn` failure classified `RETRYABLE`, `Retry-After` parsing, and optional `PinnedEgressHTTPAdapter`.
+
 AgentTrace is a zero-dependency, OpenTelemetry-compatible tracing engine for autonomous AI agents and tool execution pipelines.
 
 ---
