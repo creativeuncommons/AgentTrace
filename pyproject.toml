@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "creativeuncommons-agenttrace"
-version = "2.0.0"
+version = "2.1.0"
 authors = [{ name = "J.C. Van Ocker", email = "jc@creativeuncommonssoftware.com" }]
 description = "Zero-dependency W3C traceparent distributed tracing, SQLite span storage, and OTLP/HTTP v2 exporter for AI agents."
 readme = "README.md"

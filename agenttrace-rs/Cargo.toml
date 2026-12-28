@@ -1,6 +1,6 @@
 [package]
 name = "agenttrace-rs"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 description = "Zero-bloat W3C distributed tracing & trajectory telemetry for autonomous AI agents in Rust"
 license = "MIT OR Apache-2.0"
